@@ -687,6 +687,8 @@ mp4_parser_parse_stts_atom(atom_info_t* atom_info, frames_parse_context_t* conte
 	uint64_t end_time;
 	uint64_t clip_from = 0;
 	uint64_t requested_clip_from;
+	uint64_t clip_key_frame = ULLONG_MAX;
+	uint64_t hold_from;
 	uint64_t clip_from_accum_duration = 0;
 	uint64_t clip_to;
 	uint64_t accum_duration;
@@ -812,16 +814,17 @@ mp4_parser_parse_stts_atom(atom_info_t* atom_info, frames_parse_context_t* conte
 			frame_index = key_frame_index;
 			accum_duration += (uint64_t)skip_count * sample_duration;
 
-			// update the parse params clip from so that subsequent tracks will have their
-			// timestamps start from the same position
-			context->parse_params.clip_from = (accum_duration * 1000) / timescale;
-			clip_from = ((uint64_t)context->parse_params.clip_from * timescale) / 1000;
+			// the video starts at this key frame, but clip_from stays where it was asked for: the
+			// key frame is timed from there, and the other tracks start there (see below)
+			clip_key_frame = accum_duration;
 		}
 
-		// calculate the clip from duration
-		clip_from_accum_duration = accum_duration;
+		// every track of every file of the clip counts its time from the requested position, not
+		// from its first frame: the video of each rendition starts at its own key frame, as late
+		// as it is after clip_from, and stays in sync with audio read from another file
+		clip_from_accum_duration = requested_clip_from;
 
-		// measure against requested position, realigned clip_from loses the gap
+		// 0: the times already count from the requested position
 		context->clip_from_frame_offset = clip_from_accum_duration - requested_clip_from;
 	}
 
@@ -1025,6 +1028,18 @@ mp4_parser_parse_stts_atom(atom_info_t* atom_info, frames_parse_context_t* conte
 		}
 	}
 
+	// the clip's first video frame, its key frame after clip_from, is shown from the start of its
+	// segment (clip_from in the first one), and lasts until the next frame: the video has no gap
+	// before it, and the other tracks start with the segment (see range->start below)
+	if (context->first_frame_time_offset == clip_key_frame && frames_array.nelts > 0) {
+		hold_from = start_time > clip_from_accum_duration ? start_time : clip_from_accum_duration;
+		cur_frame = frames_array.elts;
+		if (clip_key_frame > hold_from && clip_key_frame - hold_from <= UINT_MAX - cur_frame->duration) {
+			cur_frame->duration += (uint32_t)(clip_key_frame - hold_from);
+			context->first_frame_time_offset = hold_from;
+		}
+	}
+
 	if (context->parse_params.clip_to == UINT_MAX) {
 		clip_to = ULLONG_MAX;
 	} else {
@@ -1035,6 +1050,12 @@ mp4_parser_parse_stts_atom(atom_info_t* atom_info, frames_parse_context_t* conte
 	if (context->stss_entries != 0) {
 		if (frames_array.nelts == 0) {
 			context->first_frame_time_offset -= clip_from_accum_duration;
+
+			// the clip's video starts after this segment: the other tracks play it whole
+			if (clip_key_frame != ULLONG_MAX && clip_key_frame >= end_time) {
+				return VOD_OK;
+			}
+
 			range->start = 0;
 			range->end = 0;
 			return VOD_OK;
