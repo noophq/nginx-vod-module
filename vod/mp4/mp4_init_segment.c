@@ -265,10 +265,10 @@ mp4_init_segment_get_track_sizes(
 	size_t mdhd_atom_size;
 	size_t hdlr_atom_size = 0;
 
-	if (cur_track->media_info.media_type == MEDIA_TYPE_SUBTITLE) {
-		result->stsd_size = sizeof(smpte_tt_stsd_atom);
-	} else if (stsd_atom_writer != NULL) {
+	if (stsd_atom_writer != NULL) {
 		result->stsd_size = stsd_atom_writer->atom_size;
+	} else if (cur_track->media_info.media_type == MEDIA_TYPE_SUBTITLE) {
+		result->stsd_size = sizeof(smpte_tt_stsd_atom);
 	} else {
 		result->stsd_size = cur_track->raw_atoms[RTA_STSD].size;
 	}
@@ -829,10 +829,10 @@ mp4_init_segment_write(
 
 		// moov.trak.mdia.minf.stbl
 		write_atom_header(p, track_sizes->stbl_size, 's', 't', 'b', 'l');
-		if (cur_track->media_info.media_type == MEDIA_TYPE_SUBTITLE) {
-			p = vod_copy(p, smpte_tt_stsd_atom, sizeof(smpte_tt_stsd_atom));
-		} else if (stsd_atom_writers != NULL && stsd_atom_writers[i].write != NULL) {
+		if (stsd_atom_writers != NULL && stsd_atom_writers[i].write != NULL) {
 			p = stsd_atom_writers[i].write(stsd_atom_writers[i].context, p);
+		} else if (cur_track->media_info.media_type == MEDIA_TYPE_SUBTITLE) {
+			p = vod_copy(p, smpte_tt_stsd_atom, sizeof(smpte_tt_stsd_atom));
 		} else {
 			p = mp4_copy_atom(p, cur_track->raw_atoms[RTA_STSD]);
 		}
@@ -845,6 +845,60 @@ mp4_init_segment_write(
 	}
 
 	return p;
+}
+
+// WebVTT in ISO BMFF (ISO/IEC 14496-30): a 'wvtt' sample entry, its configuration the WebVTT header
+static const u_char wvtt_stsd_atom[] = {
+	0x00, 0x00, 0x00, 0x2E, // size = 46
+	0x73, 0x74, 0x73, 0x64, // stsd
+	0x00,                   // version
+	0x00, 0x00, 0x00,       // flags
+	0x00, 0x00, 0x00, 0x01, // entry_count = 1
+
+	0x00, 0x00, 0x00, 0x1E, // size = 30
+	0x77, 0x76, 0x74, 0x74, // wvtt
+	0x00, 0x00, 0x00, 0x00, // reserved[6]
+	0x00, 0x00,
+	0x00, 0x01,             // data_reference_index = 1
+
+	0x00, 0x00, 0x00, 0x0E, // size = 14
+	0x76, 0x74, 0x74, 0x43, // vttC
+	0x57, 0x45, 0x42, 0x56, // WEBVTT
+	0x54, 0x54,
+};
+
+static u_char*
+mp4_init_segment_write_wvtt_stsd(void* context, u_char* p) {
+	return vod_copy(p, wvtt_stsd_atom, sizeof(wvtt_stsd_atom));
+}
+
+vod_status_t
+mp4_init_segment_get_wvtt_stsd_writers(request_context_t* request_context, media_set_t* media_set, atom_writer_t** result) {
+	atom_writer_t* stsd_atom_writer;
+	media_track_t* cur_track;
+	media_track_t* last_track;
+
+	stsd_atom_writer = vod_alloc(request_context->pool, sizeof(*stsd_atom_writer) * media_set->total_track_count);
+	if (stsd_atom_writer == NULL) {
+		vod_log_debug0(
+			VOD_LOG_DEBUG_LEVEL, request_context->log, 0, "mp4_init_segment_get_wvtt_stsd_writers: vod_alloc failed"
+		);
+		return VOD_ALLOC_FAILED;
+	}
+
+	*result = stsd_atom_writer;
+
+	cur_track = media_set->filtered_tracks;
+	last_track = cur_track + media_set->total_track_count;
+	for (; cur_track < last_track; cur_track++, stsd_atom_writer++) {
+		vod_memzero(stsd_atom_writer, sizeof(*stsd_atom_writer));
+		if (cur_track->media_info.media_type == MEDIA_TYPE_SUBTITLE) {
+			stsd_atom_writer->atom_size = sizeof(wvtt_stsd_atom);
+			stsd_atom_writer->write = mp4_init_segment_write_wvtt_stsd;
+		}
+	}
+
+	return VOD_OK;
 }
 
 vod_status_t

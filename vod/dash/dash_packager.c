@@ -132,6 +132,14 @@ static const char mpd_representation_header_subtitle_smpte_tt[] =
 	"          startWithSAP=\"1\"\n"
 	"          bandwidth=\"0\">\n";
 
+static const char mpd_representation_header_subtitle_wvtt[] =
+	"      <Representation\n"
+	"          id=\"%V\"\n"
+	"          mimeType=\"application/mp4\"\n"
+	"          codecs=\"wvtt\"\n"
+	"          startWithSAP=\"1\"\n"
+	"          bandwidth=\"0\">\n";
+
 static const u_char mpd_representation_footer[] = "      </Representation>\n";
 
 static const char mpd_representation_subtitle_vtt[] =
@@ -288,6 +296,18 @@ static dash_codec_info_t dash_codecs[VOD_CODEC_ID_COUNT] = {
 	{vod_string("application/mp4"), vod_string("mp4"), vod_string("ttml")}, // webvtt
 };
 
+static vod_str_t wvtt_frag_file_ext = vod_string("wvtt");
+
+// the extension of a track's fragments: a subtitle fragment is .ttml (SMPTE-TT) or .wvtt (WebVTT)
+static vod_str_t*
+dash_packager_get_frag_file_ext(dash_manifest_config_t* conf, media_track_t* track) {
+	if (track->media_info.media_type == MEDIA_TYPE_SUBTITLE && conf->subtitle_format == SUBTITLE_FORMAT_WVTT) {
+		return &wvtt_frag_file_ext;
+	}
+
+	return &dash_codecs[track->media_info.codec_id].frag_file_ext;
+}
+
 // mpd writing code
 static bool_t
 dash_packager_compare_tracks(uintptr_t bitrate_threshold, const media_info_t* mi1, const media_info_t* mi2) {
@@ -436,7 +456,7 @@ dash_packager_write_segment_template(
 		base_url,
 		&conf->fragment_file_name_prefix,
 		index_shift_str,
-		&dash_codecs[reference_track->media_info.codec_id].frag_file_ext,
+		dash_packager_get_frag_file_ext(conf, reference_track),
 		base_url,
 		&conf->init_file_name_prefix,
 		clip_spec,
@@ -479,7 +499,7 @@ dash_packager_write_segment_timeline(
 		mpd_segment_template_header,
 		base_url,
 		&conf->fragment_file_name_prefix,
-		&dash_codecs[reference_track->media_info.codec_id].frag_file_ext,
+		dash_packager_get_frag_file_ext(conf, reference_track),
 		base_url,
 		&conf->init_file_name_prefix,
 		clip_spec,
@@ -598,7 +618,7 @@ dash_packager_write_segment_list(
 			&conf->fragment_file_name_prefix,
 			start_number + i + 1,
 			&track_spec,
-			&dash_codecs[cur_track->media_info.codec_id].frag_file_ext
+			dash_packager_get_frag_file_ext(conf, cur_track)
 		);
 	}
 
@@ -850,7 +870,7 @@ dash_packager_write_mpd_period(u_char* p, write_period_context_t* context) {
 			break;
 
 		case MEDIA_TYPE_SUBTITLE:
-			if (context->conf->subtitle_format == SUBTITLE_FORMAT_SMPTE_TT) {
+			if (context->conf->subtitle_format != SUBTITLE_FORMAT_WEBVTT) { // segmented: SMPTE-TT or WebVTT in ISO BMFF
 				p = vod_sprintf(p, mpd_adaptation_header_subtitle_smpte_tt, adapt_id++, lang_str);
 
 				if (reference_track->media_info.tags.label.len > 0) {
@@ -990,7 +1010,13 @@ dash_packager_write_mpd_period(u_char* p, write_period_context_t* context) {
 				break;
 
 			case MEDIA_TYPE_SUBTITLE:
-				p = vod_sprintf(p, mpd_representation_header_subtitle_smpte_tt, &representation_id);
+				p = vod_sprintf(
+					p,
+					context->conf->subtitle_format == SUBTITLE_FORMAT_WVTT
+						? mpd_representation_header_subtitle_wvtt
+						: mpd_representation_header_subtitle_smpte_tt,
+					&representation_id
+				);
 				break;
 			}
 
@@ -1992,6 +2018,313 @@ dash_packager_build_fragment_header(
 			request_context->log,
 			0,
 			"dash_packager_build_fragment_header: result length %uz exceeded allocated length %uz",
+			result->len,
+			result_size
+		);
+		return VOD_UNEXPECTED;
+	}
+
+	return VOD_OK;
+}
+
+// WebVTT in ISO BMFF (ISO/IEC 14496-30, DASH-IF IOP): the cues of a segment as samples that follow
+// each other, each holding the cues shown during it ('vttc' boxes: 'iden', 'sttg', 'payl'), or none
+// ('vtte'). Unlike SMPTE-TT, a sample carries no time of its own: its place in the track is its time.
+// Times are those of the video's fragments: relative to the period (the clip) with discontinuity, so
+// that a live MPD's players place the cues in the period they are in.
+
+typedef struct {
+	int64_t start;
+	int64_t end;
+	vod_str_t id;
+	vod_str_t settings;
+	vod_str_t payload;
+} wvtt_cue_t;
+
+static vod_str_t
+wvtt_trim(u_char* start, u_char* end) {
+	vod_str_t result;
+
+	while (start < end && (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n')) {
+		start++;
+	}
+
+	while (end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) {
+		end--;
+	}
+
+	result.data = start;
+	result.len = end - start;
+	return result;
+}
+
+static size_t
+wvtt_cue_box_size(wvtt_cue_t* cue) {
+	size_t size = ATOM_HEADER_SIZE + ATOM_HEADER_SIZE + cue->payload.len; // vttc + payl
+
+	if (cue->id.len > 0) {
+		size += ATOM_HEADER_SIZE + cue->id.len; // iden
+	}
+
+	if (cue->settings.len > 0) {
+		size += ATOM_HEADER_SIZE + cue->settings.len; // sttg
+	}
+
+	return size;
+}
+
+static u_char*
+wvtt_write_cue_box(u_char* p, wvtt_cue_t* cue) {
+	write_atom_header(p, wvtt_cue_box_size(cue), 'v', 't', 't', 'c');
+
+	if (cue->id.len > 0) {
+		write_atom_header(p, ATOM_HEADER_SIZE + cue->id.len, 'i', 'd', 'e', 'n');
+		p = vod_copy(p, cue->id.data, cue->id.len);
+	}
+
+	if (cue->settings.len > 0) {
+		write_atom_header(p, ATOM_HEADER_SIZE + cue->settings.len, 's', 't', 't', 'g');
+		p = vod_copy(p, cue->settings.data, cue->settings.len);
+	}
+
+	write_atom_header(p, ATOM_HEADER_SIZE + cue->payload.len, 'p', 'a', 'y', 'l');
+	return vod_copy(p, cue->payload.data, cue->payload.len);
+}
+
+static int
+wvtt_compare_times(const void* first, const void* second) {
+	int64_t a = *(const int64_t*)first;
+	int64_t b = *(const int64_t*)second;
+
+	return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+vod_status_t
+dash_packager_build_wvtt_fragment(
+	request_context_t* request_context,
+	media_set_t* media_set,
+	uint32_t segment_index,
+	bool_t size_only,
+	vod_str_t* result
+) {
+	frame_list_part_t* part;
+	media_track_t* cur_track;
+	input_frame_t* cur_frame;
+	input_frame_t* last_frame;
+	sidx_params_t sidx_params;
+	wvtt_cue_t* cues;
+	wvtt_cue_t* cue;
+	int64_t* bounds;
+	int64_t segment_start;
+	int64_t segment_end;
+	int64_t origin;
+	int64_t time;
+	u_char* src;
+	u_char* src_end;
+	u_char* line_end;
+	u_char* reference_size;
+	u_char* p;
+	size_t cue_capacity = 0;
+	size_t cue_count = 0;
+	size_t bound_count;
+	size_t sample_count;
+	size_t samples_size;
+	size_t sample_size;
+	size_t moof_atom_size;
+	size_t traf_atom_size;
+	size_t trun_atom_size;
+	size_t result_size;
+	size_t i;
+	size_t j;
+
+	// the times of the video's fragments (dash_packager_get_clip_pres_time), in milliseconds
+	if (media_set->use_discontinuity) {
+		origin = media_set->timing.original_first_time;
+	} else {
+		origin = media_set->timing.segment_base_time == SEGMENT_BASE_TIME_RELATIVE
+		           ? 0
+		           : (int64_t)media_set->timing.segment_base_time;
+	}
+
+	segment_start = (int64_t)media_set->segment_start_time - origin;
+	segment_end = segment_start + media_set->segment_duration;
+
+	for (cur_track = media_set->filtered_tracks; cur_track < media_set->filtered_tracks_end; cur_track++) {
+		cue_capacity += cur_track->frame_count;
+	}
+
+	cues = vod_alloc(request_context->pool, sizeof(cues[0]) * (cue_capacity + 1));
+	bounds = vod_alloc(request_context->pool, sizeof(bounds[0]) * (2 * cue_capacity + 2));
+	if (cues == NULL || bounds == NULL) {
+		vod_log_debug0(
+			VOD_LOG_DEBUG_LEVEL, request_context->log, 0, "dash_packager_build_wvtt_fragment: vod_alloc failed"
+		);
+		return VOD_ALLOC_FAILED;
+	}
+
+	// the cues within the segment, cut to it
+	for (cur_track = media_set->filtered_tracks; cur_track < media_set->filtered_tracks_end; cur_track++) {
+		time = (int64_t)cur_track->clip_start_time - origin + cur_track->first_frame_time_offset;
+		part = &cur_track->frames;
+		last_frame = part->last_frame;
+		for (cur_frame = part->first_frame;; cur_frame++) {
+			if (cur_frame >= last_frame) {
+				if (part->next == NULL) {
+					break;
+				}
+				part = part->next;
+				cur_frame = part->first_frame;
+				last_frame = part->last_frame;
+			}
+
+			if (cue_count >= cue_capacity) {
+				break;
+			}
+
+			cue = &cues[cue_count];
+			cue->start = vod_max(time, segment_start);
+			cue->end = vod_min(time + cur_frame->pts_delay, segment_end);
+			time += cur_frame->duration;
+			if (cue->end <= cue->start) {
+				continue;
+			}
+
+			// the frame holds the cue's id (key_frame bytes), the rest of its timings line (its
+			// settings), then its payload (webvtt_parse_frames)
+			src = (u_char*)(uintptr_t)cur_frame->offset;
+			src_end = src + cur_frame->size;
+			cue->id = wvtt_trim(src, src + cur_frame->key_frame);
+			src += cur_frame->key_frame;
+			for (line_end = src; line_end < src_end && *line_end != '\n'; line_end++)
+				;
+			cue->settings = wvtt_trim(src, line_end);
+			cue->payload = wvtt_trim(line_end, src_end);
+			cue_count++;
+		}
+	}
+
+	// the samples: the segment cut at every start and end of a cue
+	bound_count = 0;
+	bounds[bound_count++] = segment_start;
+	bounds[bound_count++] = segment_end;
+	for (i = 0; i < cue_count; i++) {
+		bounds[bound_count++] = cues[i].start;
+		bounds[bound_count++] = cues[i].end;
+	}
+
+	qsort(bounds, bound_count, sizeof(bounds[0]), wvtt_compare_times);
+	for (i = 1, j = 1; i < bound_count; i++) {
+		if (bounds[i] != bounds[j - 1]) {
+			bounds[j++] = bounds[i];
+		}
+	}
+	bound_count = j;
+	sample_count = bound_count - 1;
+
+	samples_size = 0;
+	for (i = 0; i < sample_count; i++) {
+		sample_size = 0;
+		for (j = 0; j < cue_count; j++) {
+			if (cues[j].start <= bounds[i] && cues[j].end >= bounds[i + 1]) {
+				sample_size += wvtt_cue_box_size(&cues[j]);
+			}
+		}
+		samples_size += sample_size > 0 ? sample_size : ATOM_HEADER_SIZE; // vtte
+	}
+
+	// sizes
+	sidx_params.timescale = DASH_TIMESCALE;
+	sidx_params.earliest_pres_time = dash_rescale_millis(segment_start);
+	sidx_params.total_frames_duration = dash_rescale_millis(segment_end - segment_start);
+
+	trun_atom_size = ATOM_HEADER_SIZE + sizeof(trun_atom_t) + sample_count * sizeof(trun_audio_frame_t);
+	traf_atom_size = ATOM_HEADER_SIZE
+	               + ATOM_HEADER_SIZE + sizeof(tfhd_atom_t)
+	               + (sidx_params.earliest_pres_time > UINT_MAX
+	                      ? ATOM_HEADER_SIZE + sizeof(tfdt64_atom_t)
+	                      : ATOM_HEADER_SIZE + sizeof(tfdt_atom_t))
+	               + trun_atom_size;
+	moof_atom_size = ATOM_HEADER_SIZE + ATOM_HEADER_SIZE + sizeof(mfhd_atom_t) + traf_atom_size;
+
+	result_size = dash_packager_get_styp_sidx_atoms_size(sidx_params.earliest_pres_time > UINT_MAX)
+	            + moof_atom_size
+	            + ATOM_HEADER_SIZE
+	            + samples_size;
+
+	result->len = result_size;
+	if (size_only) {
+		return VOD_OK;
+	}
+
+	p = vod_alloc(request_context->pool, result_size);
+	if (p == NULL) {
+		vod_log_debug0(
+			VOD_LOG_DEBUG_LEVEL, request_context->log, 0, "dash_packager_build_wvtt_fragment: vod_alloc failed (2)"
+		);
+		return VOD_ALLOC_FAILED;
+	}
+
+	result->data = p;
+
+	// styp
+	p = vod_copy(p, styp_atom, sizeof(styp_atom));
+
+	// sidx
+	if (sidx_params.earliest_pres_time > UINT_MAX) {
+		p = dash_packager_write_sidx64_atom(p, &sidx_params, &reference_size);
+	} else {
+		p = dash_packager_write_sidx_atom(p, &sidx_params, &reference_size);
+	}
+	write_be32(reference_size, moof_atom_size + ATOM_HEADER_SIZE + samples_size);
+
+	// moof
+	write_atom_header(p, moof_atom_size, 'm', 'o', 'o', 'f');
+	p = mp4_fragment_write_mfhd_atom(p, segment_index);
+	write_atom_header(p, traf_atom_size, 't', 'r', 'a', 'f');
+	p = mp4_fragment_write_tfhd_atom(p, 1, 0);
+	if (sidx_params.earliest_pres_time > UINT_MAX) {
+		p = mp4_fragment_write_tfdt64_atom(p, sidx_params.earliest_pres_time);
+	} else {
+		p = mp4_fragment_write_tfdt_atom(p, (uint32_t)sidx_params.earliest_pres_time);
+	}
+
+	write_atom_header(p, trun_atom_size, 't', 'r', 'u', 'n');
+	write_fullbox_header(p, 0, TRUN_AUDIO_FLAGS);
+	write_be32(p, sample_count);
+	write_be32(p, moof_atom_size + ATOM_HEADER_SIZE); // data_offset: the mdat's payload, from the moof
+	for (i = 0; i < sample_count; i++) {
+		sample_size = 0;
+		for (j = 0; j < cue_count; j++) {
+			if (cues[j].start <= bounds[i] && cues[j].end >= bounds[i + 1]) {
+				sample_size += wvtt_cue_box_size(&cues[j]);
+			}
+		}
+		write_be32(p, dash_rescale_millis(bounds[i + 1] - bounds[i])); // sample_duration
+		write_be32(p, sample_size > 0 ? sample_size : ATOM_HEADER_SIZE); // sample_size
+	}
+
+	// mdat
+	write_atom_header(p, ATOM_HEADER_SIZE + samples_size, 'm', 'd', 'a', 't');
+	for (i = 0; i < sample_count; i++) {
+		sample_size = 0;
+		for (j = 0; j < cue_count; j++) {
+			if (cues[j].start <= bounds[i] && cues[j].end >= bounds[i + 1]) {
+				p = wvtt_write_cue_box(p, &cues[j]);
+				sample_size++;
+			}
+		}
+		if (sample_size == 0) {
+			write_atom_header(p, ATOM_HEADER_SIZE, 'v', 't', 't', 'e');
+		}
+	}
+
+	result->len = p - result->data;
+	if (result->len != result_size) {
+		vod_log_error(
+			VOD_LOG_ERR,
+			request_context->log,
+			0,
+			"dash_packager_build_wvtt_fragment: result length %uz is not the computed length %uz",
 			result->len,
 			result_size
 		);

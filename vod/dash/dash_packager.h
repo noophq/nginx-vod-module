@@ -19,6 +19,7 @@ enum {
 enum {
 	SUBTITLE_FORMAT_WEBVTT,
 	SUBTITLE_FORMAT_SMPTE_TT,
+	SUBTITLE_FORMAT_WVTT, // WebVTT in ISO BMFF segments (ISO/IEC 14496-30): handled as SMPTE-TT, but for the payload
 };
 
 typedef void (*dash_get_iframe_positions_callback_t)(
@@ -81,6 +82,14 @@ vod_status_t dash_packager_build_fragment_header(
 	bool_t size_only,
 	vod_str_t* result,
 	size_t* total_fragment_size
+);
+
+vod_status_t dash_packager_build_wvtt_fragment(
+	request_context_t* request_context,
+	media_set_t* media_set,
+	uint32_t segment_index,
+	bool_t size_only,
+	vod_str_t* result
 );
 
 vod_status_t dash_packager_simulate_iframe_ranges(

@@ -36,4 +36,9 @@ vod_status_t mp4_init_segment_get_encrypted_stsd_writers(
 	atom_writer_t** result
 );
 
+// stsd writers that give subtitle tracks a 'wvtt' sample entry (WebVTT in ISO BMFF) instead of 'stpp'
+vod_status_t mp4_init_segment_get_wvtt_stsd_writers(
+	request_context_t* request_context, media_set_t* media_set, atom_writer_t** result
+);
+
 #endif // __MP4_INIT_SEGMENT_H__

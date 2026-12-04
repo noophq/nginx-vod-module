@@ -48,6 +48,7 @@ ngx_conf_enum_t dash_manifest_formats[] = {
 ngx_conf_enum_t dash_subtitle_formats[] = {
 	{ngx_string("webvtt"), SUBTITLE_FORMAT_WEBVTT},
 	{ngx_string("smpte-tt"), SUBTITLE_FORMAT_SMPTE_TT},
+	{ngx_string("wvtt"), SUBTITLE_FORMAT_WVTT},
 	{ngx_null_string, 0},
 };
 
@@ -58,6 +59,7 @@ static const u_char fragment_file_ext[] = ".m4s";
 static const u_char webm_file_ext[] = ".webm";
 static const u_char vtt_file_ext[] = ".vtt";
 static const u_char ttml_file_ext[] = ".ttml";
+static const u_char wvtt_file_ext[] = ".wvtt";
 
 static ngx_int_t
 ngx_http_vod_dash_handle_manifest(
@@ -164,6 +166,17 @@ ngx_http_vod_dash_mp4_handle_init_segment(
 		}
 	}
 #endif // NGX_HAVE_OPENSSL_EVP
+	// WebVTT segments: the subtitle track's sample entry is 'wvtt'
+	if (stsd_atom_writers == NULL && submodule_context->conf->dash.mpd_config.subtitle_format == SUBTITLE_FORMAT_WVTT
+	    && submodule_context->media_set.track_count[MEDIA_TYPE_SUBTITLE] > 0) {
+		rc = mp4_init_segment_get_wvtt_stsd_writers(
+			&submodule_context->request_context, &submodule_context->media_set, &stsd_atom_writers
+		);
+		if (rc != VOD_OK) {
+			return ngx_http_vod_status_to_ngx_error(submodule_context->r, rc);
+		}
+	}
+
 	rc = mp4_init_segment_build(
 		&submodule_context->request_context,
 		&submodule_context->media_set,
@@ -547,6 +560,44 @@ static const ngx_http_vod_request_t dash_webvtt_file_request = {
 	NULL,
 };
 
+static ngx_int_t
+ngx_http_vod_dash_handle_wvtt_fragment(
+	ngx_http_vod_submodule_context_t* submodule_context, ngx_str_t* response, ngx_str_t* content_type
+) {
+	vod_status_t rc;
+
+	rc = dash_packager_build_wvtt_fragment(
+		&submodule_context->request_context,
+		&submodule_context->media_set,
+		submodule_context->request_params.segment_index,
+		ngx_http_vod_submodule_size_only(submodule_context),
+		response
+	);
+	if (rc != VOD_OK) {
+		ngx_log_debug1(
+			NGX_LOG_DEBUG_HTTP,
+			submodule_context->request_context.log,
+			0,
+			"ngx_http_vod_dash_handle_wvtt_fragment: dash_packager_build_wvtt_fragment failed %i",
+			rc
+		);
+		return ngx_http_vod_status_to_ngx_error(submodule_context->r, rc);
+	}
+
+	mp4_fragment_get_content_type(&submodule_context->media_set, content_type);
+	return NGX_OK;
+}
+
+static const ngx_http_vod_request_t dash_wvtt_request = {
+	REQUEST_FLAG_SINGLE_TRACK,
+	PARSE_FLAG_FRAMES_ALL | PARSE_FLAG_EXTRA_DATA,
+	REQUEST_CLASS_SEGMENT,
+	VOD_CODEC_FLAG(WEBVTT),
+	WEBVTT_TIMESCALE,
+	ngx_http_vod_dash_handle_wvtt_fragment,
+	NULL,
+};
+
 static const ngx_http_vod_request_t dash_ttml_request = {
 	REQUEST_FLAG_SINGLE_TRACK,
 	PARSE_FLAG_FRAMES_ALL | PARSE_FLAG_EXTRA_DATA,
@@ -661,6 +712,13 @@ ngx_http_vod_dash_parse_uri_file_name(
 		start_pos += conf->dash.mpd_config.fragment_file_name_prefix.len;
 		end_pos -= sizeof(ttml_file_ext) - 1;
 		*request = &dash_ttml_request;
+		flags = PARSE_FILE_NAME_EXPECT_SEGMENT_INDEX;
+	}
+	// webvtt fragment (WebVTT in ISO BMFF)
+	else if (ngx_http_vod_match_prefix_postfix(start_pos, end_pos, &conf->dash.mpd_config.fragment_file_name_prefix, wvtt_file_ext)) {
+		start_pos += conf->dash.mpd_config.fragment_file_name_prefix.len;
+		end_pos -= sizeof(wvtt_file_ext) - 1;
+		*request = &dash_wvtt_request;
 		flags = PARSE_FILE_NAME_EXPECT_SEGMENT_INDEX;
 	}
 	// webvtt file
