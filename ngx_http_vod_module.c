@@ -1554,6 +1554,27 @@ ngx_http_vod_get_sequence_tracks_mask(
 	}
 }
 
+// the clip's "tracks" renumber its tracks: the request's track n is the clip's n-th selected track
+// of that type (a1 = the first audio track the clip selects), not the file's track n. A clip without
+// "tracks" selects every track, so its track n is the file's, as before.
+static void
+ngx_http_vod_select_clip_tracks(track_mask_t result, track_mask_t clip_tracks, track_mask_t request_tracks) {
+	uint32_t track_index;
+	uint32_t clip_track_index = 0;
+
+	vod_track_mask_reset_all_bits(result);
+	for (track_index = 0; track_index < MAX_TRACK_COUNT; track_index++) {
+		if (!vod_is_bit_set(clip_tracks, track_index)) {
+			continue;
+		}
+
+		if (vod_is_bit_set(request_tracks, clip_track_index)) {
+			vod_set_bit(result, track_index);
+		}
+		clip_track_index++;
+	}
+}
+
 static void
 ngx_http_vod_init_parse_params_metadata(
 	ngx_http_vod_ctx_t* ctx, track_mask_t* tracks_mask, media_parse_params_t* parse_params
@@ -1582,7 +1603,7 @@ ngx_http_vod_init_parse_params_metadata(
 	}
 
 	for (media_type = 0; media_type < MEDIA_TYPE_COUNT; media_type++) {
-		vod_track_mask_and_bits(
+		ngx_http_vod_select_clip_tracks(
 			tracks_mask[media_type], cur_source->tracks_mask[media_type], request_tracks_mask[media_type]
 		);
 	}

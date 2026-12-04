@@ -3388,6 +3388,7 @@ mp4_parser_parse_frames(
 	vod_array_t tracks;
 	uint64_t last_offset;
 	uint32_t media_type;
+	uint32_t clip_track_index;
 
 	if (vod_array_init(&tracks, request_context->pool, 2, sizeof(media_track_t)) != VOD_OK) {
 		vod_log_debug0(
@@ -3599,7 +3600,13 @@ mp4_parser_parse_frames(
 		// copy the result
 		result_track->media_info = cur_track->media_info;
 		result_track->encryption_info = context.encryption_info;
-		result_track->index = cur_track->track_index;
+		// numbered among the tracks the clip selects (ngx_http_vod_select_clip_tracks)
+		result_track->index = 0;
+		for (clip_track_index = 0; clip_track_index < cur_track->track_index; clip_track_index++) {
+			if (vod_is_bit_set(source->tracks_mask[cur_track->media_info.media_type], clip_track_index)) {
+				result_track->index++;
+			}
+		}
 		result_track->frame_count = context.frame_count;
 		result_track->key_frame_count = context.key_frame_count;
 		result_track->total_frames_size = context.total_frames_size;
